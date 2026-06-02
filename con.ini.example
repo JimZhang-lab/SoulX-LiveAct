@@ -1,0 +1,48 @@
+[server]
+# Flask 服务端口
+port = 5001
+# 纯 API 端口 (无 GUI，仅 /api/* + /stream/*，供 server 端调用)
+api_port = 5002
+# API 鉴权密钥，调用 /api/* 时需在 Header X-API-Key 中携带
+api_key = sk-your-liveact-api-key
+
+[model]
+# 模型权重目录
+ckpt_dir = /path/to/LiveAct
+# wav2vec2 模型目录
+wav2vec_dir = /path/to/chinese-wav2vec2-base
+# 生成视频分辨率 (宽*高)
+# 推荐: 416*720(竖屏实时) / 512*512(方形实时) / 576*768(竖屏高质量) / 480*832(横屏最佳画质)
+size = 576*768
+# 目标帧率
+fps = 24
+# 随机种子
+seed = 42
+
+[optimization]
+# 是否将 T5 放到 CPU
+t5_cpu = false
+# 是否启用 FP8 KV Cache (省显存但略降画质)
+fp8_kv_cache = false
+# 是否启用 FP8 GEMM 加速 (RTX PRO 6000 支持，推荐开启)
+fp8_gemm = true
+# 是否启用 FP4 GEMM 加速 (Blackwell B系列GPU: RTX PRO 6000/RTX 5090/B100/B200)
+# 注意: 需要安装 lightx2v_kernel，FP4 比 FP8 更快但画质略降
+# fp4 和 fp8 二选一，fp4 优先级更高
+fp4_gemm = false
+# 是否将模型 block 逐层卸载到 CPU
+block_offload = false
+# 是否允许 API 传入服务器本地绝对路径作为输入 (内网可开启)
+allow_local_path = true
+
+[run]
+# GPU 设备编号 (逗号分隔)
+cuda_devices = 0,1
+# 每节点进程数 (即使用的 GPU 数量)
+nproc_per_node = 2
+# 是否启用 channels_last_3d 内存格式优化
+channels_last_3d = true
+
+[output]
+# 生成视频保存目录
+video_save_path = ./generated_videos

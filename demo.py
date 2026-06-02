@@ -1,5 +1,4 @@
 import os
-import argparse
 import threading
 import time
 import socket
@@ -14,7 +13,7 @@ import torchaudio
 import torchaudio.transforms as T
 from torchvision import transforms
 from PIL import Image
-from flask import Flask, render_template_string, send_from_directory, jsonify, request, render_template
+from flask import Flask, render_template_string, send_from_directory, jsonify, request, render_template, send_file
 
 from lightx2v.models.video_encoders.hf.wan.vae import WanVAE as LightVAE
 from util_liveact import center_rescale_crop_keep_ratio, get_embedding, get_msk, get_audio_emb
@@ -23,9 +22,16 @@ from wan.modules.t5 import T5EncoderModel
 from src.audio_analysis.wav2vec2 import Wav2Vec2Model
 from transformers import Wav2Vec2FeatureExtractor
 from fp8_gemm import FP8GemmOptions, enable_fp8_gemm
+from fp4_gemm import FP4GemmOptions, enable_fp4_gemm
 import queue
 from datetime import timedelta
 import errno
+import uuid
+import base64
+import urllib.request
+import urllib.error
+import hmac
+import functools
 
 # ================= 1. 全局环境与配置 =================
 
@@ -37,6 +43,8 @@ torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = True
 torch.backends.cudnn.allow_tf32 = True
 
 app = Flask(__name__)
+# 纯 API 应用 (运行在独立端口，无 GUI，仅 /api/* + /stream/*)
+api_app = Flask(__name__ + "_api")
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 UPLOAD_ROOT = os.path.join(BASE_DIR, "uploads")
 HLS_ROOT = os.path.join(BASE_DIR, "hls_output")
@@ -45,6 +53,31 @@ task_queue = queue.Queue()
 
 os.makedirs(UPLOAD_ROOT, exist_ok=True)
 os.makedirs(HLS_ROOT, exist_ok=True)
+
+# API 鉴权配置
+# 由 con.ini [server] api_key 设置，启动时加载
+API_KEY = ""
+
+
+def require_api_key(f):
+    """装饰器: 对 /api/* 路由做 API Key 校验，未设置 key 时跳过校验"""
+    @functools.wraps(f)
+    def decorated(*args, **kwargs):
+        if not API_KEY:
+            # 未配置 key，不做鉴权
+            return f(*args, **kwargs)
+        # 支持 Header 和 Query Param 两种传法
+        provided = (
+            request.headers.get("X-API-Key")
+            or request.headers.get("Authorization", "").removeprefix("Bearer ").strip()
+            or request.args.get("api_key")
+        )
+        if not provided:
+            return jsonify({"status": "error", "message": "缺少 API Key (X-API-Key header 或 ?api_key= 参数)"}), 401
+        if not hmac.compare_digest(provided, API_KEY):
+            return jsonify({"status": "error", "message": "API Key 无效"}), 403
+        return f(*args, **kwargs)
+    return decorated
 
 # 状态变量
 streaming_active = False
@@ -86,6 +119,55 @@ def get_task_status(task_id):
         return dict(data) if data is not None else None
 
 
+def _save_data_to_file(data_field, dst_path, kind="file"):
+    """
+    Resolve an input field into a local file at dst_path.
+
+    Accepts any of:
+      - http(s) URL            -> downloaded
+      - data URI / base64 str  -> decoded
+      - absolute local path    -> copied (server-side file already present)
+    """
+    if not isinstance(data_field, str) or not data_field.strip():
+        raise ValueError(f"{kind} 参数为空或格式不正确")
+
+    value = data_field.strip()
+
+    # 1. Remote URL
+    if value.startswith("http://") or value.startswith("https://"):
+        try:
+            req = urllib.request.Request(value, headers={"User-Agent": "LiveAct/1.0"})
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                content = resp.read()
+        except urllib.error.URLError as e:
+            raise RuntimeError(f"{kind} URL 下载失败: {e}")
+        with open(dst_path, "wb") as f:
+            f.write(content)
+        return dst_path
+
+    # 2. data URI (e.g. "data:image/png;base64,....")
+    if value.startswith("data:"):
+        try:
+            value = value.split(",", 1)[1]
+        except IndexError:
+            raise ValueError(f"{kind} data URI 格式不正确")
+
+    # 3. Server-side local path (仅允许内网直接访问，穿透到公网时建议关闭)
+    if os.environ.get("LIVEACT_ALLOW_LOCAL_PATH", "0") == "1":
+        if os.path.isabs(value) and os.path.exists(value):
+            shutil.copyfile(value, dst_path)
+            return dst_path
+
+    # 4. Raw base64 string
+    try:
+        content = base64.b64decode(value, validate=True)
+    except Exception:
+        raise ValueError(f"{kind} 既不是有效的 URL/本地路径，也不是合法的 base64 数据")
+    with open(dst_path, "wb") as f:
+        f.write(content)
+    return dst_path
+
+
 # ================= 3. 分布式推理引擎类 =================
 
 class DistributedVideoEngine:
@@ -123,7 +205,13 @@ class DistributedVideoEngine:
                                                       low_cpu_mem_usage=False)
         self.wan_i2v_model = self.wan_i2v_model.to(dtype=torch.bfloat16)
 
-        enable_fp8_gemm(self.wan_i2v_model, options=FP8GemmOptions())
+        # 根据配置选择精度加速方案
+        if getattr(args, 'fp4_gemm', False):
+            def _filter_blocks(name, module):
+                return "blocks." in name
+            enable_fp4_gemm(self.wan_i2v_model, options=FP4GemmOptions(), module_filter=_filter_blocks)
+        elif getattr(args, 'fp8_gemm', True):
+            enable_fp8_gemm(self.wan_i2v_model, options=FP8GemmOptions())
         if args.block_offload:
             for name, child in self.wan_i2v_model.named_children():
                 if name != 'blocks':
@@ -887,6 +975,7 @@ def start_stream():
 
 
 @app.route('/stream/<task_id>/<path:filename>')
+@api_app.route('/stream/<task_id>/<path:filename>')
 def serve_hls(task_id, filename):
     return send_from_directory(os.path.join(HLS_ROOT, task_id), filename)
 
@@ -902,32 +991,188 @@ def task_status(task_id):
     return jsonify(data)
 
 
+# ================= JSON POST API (供内网穿透/外部调用) =================
+#
+# 这一套接口接收纯 JSON 参数，图片/音频可以用 URL、base64 或服务器本地绝对路径传入，
+# 调用方无需上传 multipart 文件，方便经内网穿透后只传参数即可调用。
+#
+#   POST /api/generate      提交任务，返回 task_id
+#   GET  /api/status/<id>   轮询任务状态
+#   GET  /api/result/<id>   任务完成后下载最终 mp4
+#   GET  /api/stream/<id>   返回该任务的 HLS m3u8 播放地址
+#
+# /api/generate 请求体示例：
+# {
+#   "image":  "https://.../face.png",     # 必填: URL / base64 / data URI / 服务器绝对路径
+#   "audio":  "https://.../speech.wav",   # 必填: 同上
+#   "prompt": "A person is speaking naturally.",  # 选填
+#   "fps": 20,                            # 选填, 默认取服务端 --size 对应推荐值
+#   "stream_with_audio": true,            # 选填, HLS 是否封装音频
+#   "edit_prompt": [[0, 5, "smiling"]],   # 选填, 动作/表情编辑 [[start_iter,end_iter,prompt],...]
+#   "task_id": "自定义id"                  # 选填, 不传则自动生成
+# }
+
+def _build_public_base(req):
+    # 优先用反代头(内网穿透/网关常见)，否则回退到 request.host_url
+    proto = req.headers.get('X-Forwarded-Proto')
+    host = req.headers.get('X-Forwarded-Host') or req.headers.get('Host')
+    if proto and host:
+        return f"{proto}://{host}"
+    return req.host_url.rstrip('/')
+
+
+@api_app.route('/api/generate', methods=['POST'])
+@require_api_key
+def api_generate():
+    global streaming_active
+
+    payload = request.get_json(silent=True)
+    if payload is None:
+        return jsonify({"status": "error", "message": "请求体必须是合法的 JSON"}), 400
+
+    if streaming_active:
+        return jsonify({"status": "error", "message": "GPU 任务繁忙，请稍后再试"}), 429
+
+    image_field = payload.get('image')
+    audio_field = payload.get('audio')
+    if not image_field or not audio_field:
+        return jsonify({"status": "error", "message": "缺少 image 或 audio 参数"}), 400
+
+    task_id = str(payload.get('task_id') or uuid.uuid4().hex)
+    main_prompt = (payload.get('prompt') or '').strip()
+    fps = int(payload.get('fps') or 20)
+    stream_with_audio = bool(payload.get('stream_with_audio', True))
+
+    # edit_prompt: [[start_iter, end_iter, prompt], ...] -> prompt_list 与 generate_and_push 对齐
+    prompt_list = payload.get('edit_prompt') or []
+    if not isinstance(prompt_list, list):
+        return jsonify({"status": "error", "message": "edit_prompt 必须是数组"}), 400
+
+    task_upload_dir = os.path.join(UPLOAD_ROOT, task_id)
+    os.makedirs(task_upload_dir, exist_ok=True)
+    img_path = os.path.join(task_upload_dir, "input.png")
+    audio_path = os.path.join(task_upload_dir, "input.wav")
+
+    try:
+        _save_data_to_file(image_field, img_path, kind="image")
+        _save_data_to_file(audio_field, audio_path, kind="audio")
+    except (ValueError, RuntimeError) as e:
+        return jsonify({"status": "error", "message": str(e)}), 400
+
+    params = {
+        'task_id': task_id,
+        'prompt_list': prompt_list,
+        'main_prompt': main_prompt,
+        'fps': fps,
+        'img_path': img_path,
+        'audio_path': audio_path,
+        'stream_with_audio': stream_with_audio,
+    }
+
+    update_task_status(
+        task_id,
+        status="queued",
+        stage="queued",
+        message="任务已入队，等待执行",
+        total_chunks=None,
+        generated_chunks=0,
+        is_done=False,
+        stream_ready=False,
+        error=None,
+        stream_with_audio=stream_with_audio,
+    )
+
+    streaming_active = True
+    task_queue.put(params)
+
+    base = _build_public_base(request)
+    return jsonify({
+        "status": "success",
+        "task_id": task_id,
+        "status_url": f"{base}/api/status/{task_id}",
+        "result_url": f"{base}/api/result/{task_id}",
+        "stream_url": f"{base}/api/stream/{task_id}",
+    })
+
+
+@api_app.route('/api/status/<task_id>', methods=['GET'])
+@require_api_key
+def api_status(task_id):
+    data = get_task_status(task_id)
+    if data is None:
+        return jsonify({"status": "not_found", "message": "task_id 不存在"}), 404
+    base = _build_public_base(request)
+    data = dict(data)
+    data["result_url"] = f"{base}/api/result/{task_id}"
+    data["stream_url"] = f"{base}/api/stream/{task_id}"
+    return jsonify(data)
+
+
+@api_app.route('/api/result/<task_id>', methods=['GET'])
+@require_api_key
+def api_result(task_id):
+    data = get_task_status(task_id)
+    if data is None:
+        return jsonify({"status": "not_found", "message": "task_id 不存在"}), 404
+    if not data.get("is_done") or data.get("status") != "finished":
+        return jsonify({
+            "status": data.get("status", "running"),
+            "message": "任务尚未完成",
+            "stage": data.get("stage"),
+            "generated_chunks": data.get("generated_chunks"),
+            "total_chunks": data.get("total_chunks"),
+        }), 202
+    final_path = data.get("final_video_path")
+    if not final_path or not os.path.exists(final_path):
+        return jsonify({"status": "error", "message": "最终视频文件不存在"}), 404
+    return send_file(final_path, mimetype="video/mp4", as_attachment=True,
+                     download_name=f"{task_id}.mp4")
+
+
+@api_app.route('/api/stream/<task_id>', methods=['GET'])
+@require_api_key
+def api_stream(task_id):
+    data = get_task_status(task_id)
+    if data is None:
+        return jsonify({"status": "not_found", "message": "task_id 不存在"}), 404
+    base = _build_public_base(request)
+    m3u8_url = f"{base}/stream/{task_id}/{M3U8_NAME}"
+    return jsonify({
+        "status": data.get("status"),
+        "stream_ready": data.get("stream_ready", False),
+        "m3u8_url": m3u8_url,
+    })
+
+# ================= 新增：视频下载路由 =================
+@app.route('/download_video/<task_id>', methods=['GET'])
+def download_video(task_id):
+    # 构建视频所在的目录和文件名
+    video_dir = os.path.abspath(getattr(engine.args, "video_save_path", "./generated_videos"))
+    filename = f"{task_id}.mp4"
+    file_path = os.path.join(video_dir, filename)
+
+    # 检查文件是否存在
+    if not os.path.exists(file_path):
+        return jsonify({"status": "error", "message": "视频尚未生成或文件已丢失"}), 404
+
+    # 使用 send_from_directory 发送文件，as_attachment=True 强制浏览器下载而不是直接播放
+    return send_from_directory(video_dir, filename, as_attachment=True)
 # ================= 5. 分布式启动 =================
 
 
 if __name__ == '__main__':
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--ckpt_dir", type=str, required=True)
-    parser.add_argument("--wav2vec_dir", type=str, required=True)
-    parser.add_argument("--t5_cpu", action="store_true")
-    parser.add_argument("--port", type=int, default=5001)
-    parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument(
-        "--size", type=str, default="720*416",
-        help="The area (width*height) of the generated video. For the I2V task, the aspect ratio of the output video will follow that of the input image.")
-    parser.add_argument("--video_save_path", type=str, default="./generated_videos",
-                        help="Directory to save final generated videos.")
-    parser.add_argument(
-        "--fp8_kv_cache",
-        action="store_true",
-        default=False,
-        help="Whether to store kv cache in FP8 and dequantize to BF16 on use.")
-    parser.add_argument(
-        "--block_offload",
-        action="store_true",
-        default=False,
-        help="Whether to offload WanModel blocks to CPU between block forwards.")
-    args = parser.parse_args()
+    from config import cfg
+
+    args = cfg.to_args_namespace()
+
+    # 设置 API Key
+    API_KEY = cfg.api_key
+    if not API_KEY:
+        print("⚠️  警告: con.ini 中未设置 api_key，/api/* 接口无鉴权保护!")
+
+    # 设置本地路径开关到环境变量供 _save_data_to_file 读取
+    if cfg.allow_local_path:
+        os.environ["LIVEACT_ALLOW_LOCAL_PATH"] = "1"
 
     try:
         engine = DistributedVideoEngine(args)
@@ -936,8 +1181,26 @@ if __name__ == '__main__':
 
             ip = get_local_ip()
             print(f"\n🚀 LiveAct 服务启动!")
-            print(f"访问地址: http://{ip}:{args.port}\n")
-            app.run(host='0.0.0.0', port=args.port, threaded=True, debug=False)
+            print(f"GUI 前端:  http://{ip}:{cfg.port}   (演示页面, 无鉴权)")
+            print(f"纯 API:    http://{ip}:{cfg.api_port}   (/api/*, 需 X-API-Key)")
+            print(f"分辨率: {cfg.size} | FPS: {cfg.fps}")
+            print(f"FP8 GEMM: {cfg.fp8_gemm} | FP4 GEMM: {cfg.fp4_gemm}")
+            if API_KEY:
+                print(f"🔑 API Key: {API_KEY}")
+            else:
+                print(f"⚠️  API 未设置鉴权，请在 con.ini [server] 中设置 api_key")
+            print()
+
+            # 纯 API 应用在独立端口运行 (后台线程)
+            threading.Thread(
+                target=lambda: api_app.run(
+                    host='0.0.0.0', port=cfg.api_port, threaded=True, debug=False, use_reloader=False
+                ),
+                daemon=True,
+            ).start()
+
+            # GUI 应用在主线程运行
+            app.run(host='0.0.0.0', port=cfg.port, threaded=True, debug=False)
         else:
             print(f"节点 Rank {engine.rank} 等待指令...")
             control_loop_rank_other()

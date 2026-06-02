@@ -1,0 +1,52 @@
+# ===== 机密配置 (含真实 API Key / 内网地址，禁止提交) =====
+con.ini
+server/server.ini
+server/web/.env
+
+# ===== Python 缓存 / 虚拟环境 =====
+__pycache__/
+*.py[cod]
+*$py.class
+.Python
+.venv/
+venv/
+env/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.hypothesis/
+
+# ===== Node / 前端构建 =====
+node_modules/
+server/web/dist/
+dist/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# ===== 运行时生成的产物 =====
+uploads/
+hls_output/
+generated_videos/
+server/temp/
+*.mp4.tmp
+
+# ===== 数字人形象大文件 (帧序列体积大，按需本地放置) =====
+server/data/avater/*/customvideo/
+
+# ===== 模型权重 (体积巨大，不入库) =====
+*.pth
+*.safetensors
+*.bin
+*.ckpt
+
+# ===== IDE / 系统 =====
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# ===== Kiro spec / 工作区文件 (不入库) =====
+.kiro/
+.kiro/

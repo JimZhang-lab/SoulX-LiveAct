@@ -1,9 +1,8 @@
-
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
     <meta charset="UTF-8">
-    <title>LiveAct</title>
+    <title>Guixiaoxi - LiveAct</title>
     <script src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script>
     <style>
         :root { 
@@ -88,18 +87,11 @@
             transition: all 0.2s ease;
         }
 
-        .main-prompt:hover {
+        .main-prompt:hover, .main-prompt:focus {
             border-color: var(--primary);
             background: #fff;
             box-shadow: 0 4px 12px rgba(99, 102, 241, 0.08);
         }
-
-        .main-prompt:focus {
-            border-color: var(--primary);
-            background: #fff;
-            box-shadow: 0 4px 12px rgba(99, 102, 241, 0.08);
-        }
-
         
         .prompt-item { 
             background: #f8fafc; 
@@ -187,7 +179,7 @@
             background: #f5f3ff; 
         }
 
-        .fps-box {
+        .fps-box, .resolution-box, .audio-option-box {
             margin-bottom: 25px;
         }
 
@@ -235,6 +227,13 @@
 
         .file-card audio {
             width: 90%;
+            z-index: 2;
+        }
+
+        .file-card audio:not([style*="display:none"]) ~ span {
+            margin-top: 8px;
+            font-size: 11px;
+            text-align: center;
             z-index: 2;
         }
         
@@ -322,16 +321,6 @@
             border-radius: 10px; 
         }
 
-        .file-card audio:not([style*="display:none"]) ~ span {
-            margin-top: 8px;
-            font-size: 11px;
-            text-align: center;
-            z-index: 2;
-        }
-        .resolution-box {
-            margin-bottom: 25px;
-        }
-
         .resolution-value {
             width: 100%;
             background: #fff;
@@ -341,9 +330,6 @@
             border-radius: 12px;
             font-size: 14px;
             line-height: 1.4;
-        }
-        .audio-option-box {
-            margin-bottom: 25px;
         }
         
         .audio-option-row {
@@ -387,34 +373,12 @@
             color: var(--text-sub);
             word-break: break-word;
         }
-
-        .audio-option-box {
-            margin-bottom: 25px;
-        }
-
-        .audio-option-row {
-            display: flex;
-            align-items: center;
-            gap: 10px;
-            background: #fff;
-            border: 1px solid var(--border);
-            border-radius: 12px;
-            padding: 12px 14px;
-            font-size: 14px;
-            color: var(--text-main);
-        }
-
-        .audio-option-row input[type="checkbox"] {
-            width: 16px;
-            height: 16px;
-            cursor: pointer;
-        }
     </style>
 </head>
 <body>
 
     <div class="config-side">
-        <h2>LiveAct</h2>
+        <h2>Guixiaoxi</h2>
 
         <label>Prompt <span style="color:#ef4444">*</span></label>
         <div class="single-prompt-box">
@@ -443,13 +407,13 @@
             <label>Resolution</label>
             <div class="resolution-value">{{ stream_resolution }}</div>
         </div>
+
         <div class="audio-option-box">
-            
-        <label>Stream Audio</label>
-        <div class="audio-option-row">
-            <input type="checkbox" id="stream_with_audio" checked>
-            <span>播放时带音频</span>
-        </div>
+            <label>Stream Audio</label>
+            <div class="audio-option-row">
+                <input type="checkbox" id="stream_with_audio" checked>
+                <span>播放时带音频</span>
+            </div>
         </div>
         
         <label>Base Assets</label>
@@ -488,6 +452,12 @@
             <div><strong>Done:</strong> <span id="task-done">No</span></div>
             <div class="task-message" id="task-message">等待任务启动</div>
         </div>
+
+        <div id="download-container" style="display: none; margin-top: 20px; width: min(72vh, 72vw, 760px);">
+            <a id="download-btn" href="#" download class="btn-start" style="display: block; text-align: center; text-decoration: none; background: #10b981; box-shadow: 0 4px 12px rgba(16, 185, 129, 0.25);">
+                ⬇️ 下载完整视频
+            </a>
+        </div>
     </div>
 
 <script>
@@ -497,18 +467,22 @@
     let statusPollTimer = null;
 
     function stopStatusPolling() {
-    if (statusPollTimer) {
-        clearInterval(statusPollTimer);
-        statusPollTimer = null;}
+        if (statusPollTimer) {
+            clearInterval(statusPollTimer);
+            statusPollTimer = null;
+        }
     }
 
-    function renderTaskStatus(data) {
+    // 增加 taskId 参数，用于拼接下载链接
+    function renderTaskStatus(data, taskId) {
         document.getElementById('task-state').innerText = data.stage || data.status || 'unknown';
         document.getElementById('chunk-progress').innerText =
             `${data.generated_chunks ?? 0} / ${data.total_chunks ?? '?'}`;
         document.getElementById('stream-ready').innerText = data.stream_ready ? 'Yes' : 'No';
         document.getElementById('task-done').innerText = data.is_done ? 'Yes' : 'No';
         document.getElementById('task-message').innerText = data.message || '';
+
+        const downloadContainer = document.getElementById('download-container');
 
         if (data.status === 'failed') {
             status.innerText = data.message || '生成失败';
@@ -518,12 +492,27 @@
             status.innerText = "生成完成";
             status.style.color = "var(--primary)";
             btn.disabled = false;
+            
+            // 当状态为 finished 时，配置并显示下载按钮
+            if (taskId && downloadContainer) {
+                const downloadBtn = document.getElementById('download-btn');
+                // 路由对应后端的 /download_video/<task_id> 接口
+                downloadBtn.href = `/download_video/${taskId}`;
+                downloadContainer.style.display = 'block';
+            }
         } else if (data.status === 'running') {
             status.innerText = data.message || "任务执行中...";
             status.style.color = "var(--accent)";
+            // 确保任务重新运行时，隐藏上一次的下载按钮
+            if (downloadContainer) {
+                downloadContainer.style.display = 'none';
+            }
         } else if (data.status === 'queued') {
             status.innerText = data.message || "排队中...";
             status.style.color = "var(--accent)";
+            if (downloadContainer) {
+                downloadContainer.style.display = 'none';
+            }
         }
     }
 
@@ -536,7 +525,9 @@
                 if (!res.ok) return;
 
                 const data = await res.json();
-                renderTaskStatus(data);
+                
+                // 把 taskId 传进去，以便构建下载链接
+                renderTaskStatus(data, taskId);
 
                 if (data.status === 'finished' || data.status === 'failed' || data.is_done) {
                     stopStatusPolling();
@@ -549,6 +540,7 @@
         tick();
         statusPollTimer = setInterval(tick, 1000);
     }
+
     function addPrompt() {
         const container = document.getElementById('prompt-list');
         const div = document.createElement('div');
@@ -630,11 +622,6 @@
             alert("请完整上传图片和音频素材！");
             return;
         }
-
-        // if (!mainPrompt) {
-        //     alert("请填写主提示词！");
-        //     return;
-        // }
 
         const taskId = "task_" + Date.now();
         const formData = new FormData();

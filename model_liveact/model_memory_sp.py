@@ -316,7 +316,8 @@ class WanSelfAttention(nn.Module):
             [[0, 3], [3, 7]] if end_idx == 14 * frame_seqlen else \
                 [[0, 3], [3, 7]] if end_idx == 22 * frame_seqlen else -1
 
-        x = xFuserLongContextAttention(attn_type=AttnType.SAGE_FP8_SM90)(
+        # x = xFuserLongContextAttention(attn_type=AttnType.SAGE_FP8_SM90)(
+        x = xFuserLongContextAttention(attn_type=AttnType.SAGE)(
             None,
             query=causal_rope_apply(q, grid_sizes, freqs, sp_size, sp_rank,
                                     start_frame=0 if end_idx == 6 * frame_seqlen else 6).type_as(v),
